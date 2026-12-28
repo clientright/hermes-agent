@@ -334,6 +334,19 @@ def _takes_context(provider: DelegationProvider) -> bool:
     return accepts_keyword_argument(provider.route_task, "context", explicit=True, positional=2)
 
 
+def _task_requirements(task: Mapping[str, Any]) -> dict[str, Any]:
+    """What the child needs from its model, for a provider choosing one: the child's effective toolsets and role
+    (``spawn._routing_tasks``), whether it gets images and must return structured output. Only their presence
+    crosses the interface: image data and the output schema never reach the provider."""
+    toolsets, role = task.get("toolsets"), task.get("role")
+    return {
+        "toolsets": [str(name) for name in toolsets] if isinstance(toolsets, (list, tuple)) else [],
+        "has_images": bool(task.get("images")),
+        "structured_output": task.get("output_schema") is not None,
+        "role": role if isinstance(role, str) else None,
+    }
+
+
 def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]], index: int,
                task: Mapping[str, Any], config: Mapping[str, Any],
                context: Optional[RouteContext]) -> dict[str, Any]:
@@ -346,7 +359,8 @@ def _route_one(provider: DelegationProvider, declared: dict[str, dict[str, Any]]
         error = _param_error(index, name, value, declared[name])
         if error:
             raise DelegationRouteError(error)
-    payload = {"goal": task.get("goal"), "context": task.get("context"), "index": index, **params}
+    payload = {"goal": task.get("goal"), "context": task.get("context"), "index": index,
+               "requirements": _task_requirements(task), **params}
     try:
         route_task = cast("Callable[..., dict[str, Any]]", provider.route_task)  # ``context`` only when declared
         routed = route_task(payload, config) if context is None else route_task(payload, config, context=context)

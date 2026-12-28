@@ -273,8 +273,10 @@ def _build_child_agent(
     # the delegation toolset itself. A continued child's saved toolsets (the only other explicit list) carry
     # delegation exactly when it was an orchestrator, so the same rule keeps a capped leaf a leaf on continue.
     # route_cap_error judges a cap with the same rule (agent/subagents/toolsets.py::child_role).
-    effective_role = child_role(toolsets or route_toolsets, orchestrator_enabled=_get_orchestrator_enabled(),
-                                child_depth=child_depth, max_spawn=max_spawn)
+    # A route's cap applies to a fresh spawn; a continued child keeps its own resolved toolsets. An empty cap was
+    # already refused per task in resolve_task_routes (route_cap_error).
+    effective_role, child_toolsets, child_disabled_toolsets = _child_capabilities(
+        parent_agent, toolsets or route_toolsets)
 
     # One subagent_id shared by the progress callback, spawn_requested event and
     # the live registry; parent_id is set when THIS parent is itself a subagent.
@@ -285,10 +287,6 @@ def _build_child_agent(
     # global. Only fallback policy follows the owner of a per-call route such
     # as auxiliary.review.
     delegation_cfg = delegate_tool_config._load_config()
-    # A route's cap applies to a fresh spawn; a continued child keeps its own resolved toolsets. An empty cap was
-    # already refused per task in resolve_task_routes (route_cap_error).
-    child_toolsets, child_disabled_toolsets = _resolve_child_toolsets(
-        parent_agent, toolsets or route_toolsets, effective_role)
     child_prompt = _base_system_prompt(
         base_prompts, workspace_path=_resolve_workspace_hint(parent_agent), role=effective_role,
         max_spawn_depth=max_spawn, child_depth=child_depth,
@@ -644,6 +642,31 @@ def _build_children(
     return children, None
 
 
+def _child_capabilities(parent_agent, tool_list: Optional[list[str]]) -> tuple[str, list[str], list[str]]:
+    """``(role, enabled_toolsets, disabled_toolsets)`` a child of ``parent_agent`` is built with from ``tool_list``
+    (None = inherit the parent's). One rule for child construction and the requirements a provider routes on."""
+    role = child_role(tool_list, orchestrator_enabled=_get_orchestrator_enabled(),
+                      child_depth=getattr(parent_agent, "_delegate_depth", 0) + 1, max_spawn=_get_max_spawn_depth())
+    enabled, disabled = _resolve_child_toolsets(parent_agent, tool_list, role)
+    return role, enabled, disabled
+
+
+def _routing_tasks(task_list: list[dict[str, Any]], task_schemas: list[Any], task_images: list[Any],
+                   parent_agent: Any) -> list[dict[str, Any]]:
+    """The tasks as the provider routes them: each carries the role and toolsets a fresh spawn's child is built with
+    (before any route cap narrows them) and its coerced images and output schema, from which
+    ``routes._task_requirements`` reports only presence. The spawn inputs themselves are unchanged."""
+    role, enabled, disabled = _child_capabilities(parent_agent, None)
+    blocked = set(disabled)
+    toolsets = [name for name in enabled if name not in blocked]
+    return [
+        {**task, "toolsets": list(toolsets), "role": role,
+         "images": task_images[i] if i < len(task_images) else None,
+         "output_schema": task_schemas[i] if i < len(task_schemas) else None}
+        for i, task in enumerate(task_list)
+    ]
+
+
 def _routes_for(task_list: list[dict[str, Any]], cfg: dict[str, Any], credentials_cfg: Optional[dict[str, Any]],
                 parent_agent: Any) -> tuple[list[Any], Optional[str]]:
     """Per-task routes: an internal caller's explicit ``credentials_cfg`` (e.g. /review → auxiliary.review) owns
@@ -767,7 +790,11 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
         # (internal callers only, e.g. /review → auxiliary.review: a per-call routing owner shaped like the
         # delegation section, kept together with its fallback policy through child construction). Explicit-pin
         # preflight failures (e.g. pinned delegation.command missing from PATH) refuse the spawn loudly (#80450).
-        routes, err = _routes_for(task_list, cfg, credentials_cfg, parent_agent)
+        # A provider routes on the child's requirements (toolsets, role, images, structured output); an internal
+        # caller's credentials_cfg owns its route and needs none.
+        routing_tasks = (task_list if credentials_cfg is not None
+                         else _routing_tasks(task_list, task_schemas, task_images, parent_agent))
+        routes, err = _routes_for(routing_tasks, cfg, credentials_cfg, parent_agent)
     if err:
         return tool_error(err)
     routes = refuse_waiting_duplicates(task_list, routes, parent_agent)

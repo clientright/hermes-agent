@@ -767,7 +767,13 @@ def _spawn(goal, context, tasks, max_iterations, role, background, output_schema
         # (internal callers only, e.g. /review → auxiliary.review: a per-call routing owner shaped like the
         # delegation section, kept together with its fallback policy through child construction). Explicit-pin
         # preflight failures (e.g. pinned delegation.command missing from PATH) refuse the spawn loudly (#80450).
-        routes, err = _routes_for(task_list, cfg, credentials_cfg, parent_agent)
+        route_inputs = task_list
+        if credentials_cfg is None:
+            from agent.subagents.routes import routing_tasks
+            route_role = child_role(None, orchestrator_enabled=_get_orchestrator_enabled(),
+                                    child_depth=depth + 1, max_spawn=max_spawn)
+            route_inputs = routing_tasks(task_list, task_schemas, task_images, parent_agent, route_role)
+        routes, err = _routes_for(route_inputs, cfg, credentials_cfg, parent_agent)
     if err:
         return tool_error(err)
     routes = refuse_waiting_duplicates(task_list, routes, parent_agent)
